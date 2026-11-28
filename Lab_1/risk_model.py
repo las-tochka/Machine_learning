@@ -4,10 +4,8 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 
 
-from sklearn.model_selection import train_test_split
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 from pathlib import Path
-from sklearn.preprocessing import PowerTransformer
 from sklearn.linear_model import LinearRegression
 from sklearn.preprocessing import StandardScaler
 
@@ -19,23 +17,27 @@ train = pd.read_csv(TRAIN_PATH)
 test = pd.read_csv(TEST_PATH)
 sample_submission = pd.read_csv(SUBMISSION_PATH)
 
-train_model = train[
-    train["RiskScore"].notna()
-    & train["RiskScore"].between(0, 100)
-].copy()
+valid_target = train.RiskScore.notna() & ~train.RiskScore.isin(
+    [-9999999, 10000000]
+)
+train_model = (
+    train.loc[valid_target]
+    .drop_duplicates()
+    .dropna()
+    .reset_index(drop=True)
+)
 
 X = train_model.drop(columns=["RiskScore"])
-y = train_model["RiskScore"].astype(float)
+y = train_model.RiskScore.astype(float).to_numpy()
 
-X_train, X_val, y_train, y_val = train_test_split(
-    X, y, test_size=0.2, random_state=42
-)
+X_train = X
+y_train = y
 
 # ===== ШАГ 1: общие константы и threshold_features =====
 MAIN_THRESHOLDS = {
-    "CreditScore": [600, 650, 700, 750],
-    "DebtToIncomeRatio": [0.2, 0.3, 0.4, 0.5],
-    "CreditCardUtilizationRate": [0.2, 0.4, 0.6],
+    "CreditScore": [600, 650, 700],
+    "DebtToIncomeRatio": [0.2, 0.3, 0.4],
+    # "CreditCardUtilizationRate": [0.2, 0.4, 0.6],
     "LengthOfCreditHistory": [3, 7, 10],
     "AnnualIncome": [30_000, 50_000, 80_000, 120_000],
     "NetWorth": [50_000, 100_000, 250_000, 500_000],
@@ -52,12 +54,6 @@ EXTRA_THRESHOLDS = {
     "LengthOfCreditHistory": [5, 15, 20, 25],
 }
 
-
-MAIN_THRESHOLD_FEATURE_NAMES = [
-    f"{name}>={threshold}"
-    for name, thresholds in MAIN_THRESHOLDS.items()
-    for threshold in thresholds
-]
 
 EDUCATION_ORDER = {
     "High School": 0,
@@ -161,20 +157,16 @@ numeric_features = train_model_features.select_dtypes(
     include=np.number
 ).columns.tolist()
 
-numeric_medians = train_model_features[numeric_features].median()
-categorical_modes = train_model_features[categorical_features].mode().iloc[0]
-
-train_model_features[numeric_features] = train_model_features[
-    numeric_features
-].fillna(numeric_medians)
-test_features[numeric_features] = test_features[numeric_features].fillna(
-    numeric_medians
-)
-train_model_features[categorical_features] = train_model_features[
+test_numeric_fill_values = train_model_features[numeric_features].median()
+test_categorical_fill_values = train_model_features[
     categorical_features
-].fillna(categorical_modes)
+].mode().iloc[0]
+
+test_features[numeric_features] = test_features[numeric_features].fillna(
+    test_numeric_fill_values
+)
 test_features[categorical_features] = test_features[categorical_features].fillna(
-    categorical_modes
+    test_categorical_fill_values
 )
 
 main_train = main_features(train_model_features)
@@ -183,7 +175,7 @@ main_test = main_features(test_features)
 extra_test = extra_features(test_features)
 branch_weight_df = branch_weight_features(train_model_features)
 
-# ===== Backward compatibility: restore the original X_train/X_val pipeline =====
+# ===== Backward compatibility: old pipeline on the full training set =====
 def add_date_features(df):
     df = df.copy()
     date = pd.to_datetime(df["ApplicationDate"], errors="coerce")
@@ -194,7 +186,6 @@ def add_date_features(df):
 
 
 X_train = add_date_features(X_train)
-X_val = add_date_features(X_val)
 
 legacy_categorical = X_train.select_dtypes(
     include=["object", "str", "category"]
@@ -207,13 +198,7 @@ legacy_categorical_modes = X_train[legacy_categorical].mode().iloc[0]
 X_train[legacy_numeric] = X_train[legacy_numeric].fillna(
     legacy_numeric_medians
 )
-X_val[legacy_numeric] = X_val[legacy_numeric].fillna(
-    legacy_numeric_medians
-)
 X_train[legacy_categorical] = X_train[legacy_categorical].fillna(
-    legacy_categorical_modes
-)
-X_val[legacy_categorical] = X_val[legacy_categorical].fillna(
     legacy_categorical_modes
 )
 
@@ -222,14 +207,8 @@ X_train = pd.get_dummies(
     columns=legacy_categorical,
     dtype=int,
 )
-X_val = pd.get_dummies(
-    X_val,
-    columns=legacy_categorical,
-    dtype=int,
-)
-X_val = X_val.reindex(columns=X_train.columns, fill_value=0)
 
-for frame in (X_train, X_val):
+for frame in (X_train,):
     frame["Log_MonthlyIncome"] = np.log1p(
         frame["MonthlyIncome"].clip(lower=0)
     )
@@ -304,8 +283,6 @@ def add_financial_features(df):
 
 
 X_train, new_features = add_financial_features(X_train)
-X_val, _ = add_financial_features(X_val)
-X_val = X_val.reindex(columns=X_train.columns, fill_value=0)
 
 
 def add_threshold_features(df):
@@ -324,11 +301,40 @@ def add_threshold_features(df):
 
 
 X_train = add_threshold_features(X_train)
-X_val = add_threshold_features(X_val)
 num_cols = X_train.select_dtypes(include=np.number).columns
 med = X_train[num_cols].median()
 X_train[num_cols] = X_train[num_cols].fillna(med)
-X_val[num_cols] = X_val[num_cols].fillna(med)
+
+if not (
+    len(main_train)
+    == len(extra_train)
+    == len(X_train)
+    == len(y_train)
+    == len(train_model)
+):
+    raise ValueError("Feature matrices and targets must align on all train rows.")
+
+extra_scaler_full = StandardScaler().fit(extra_train)
+n_ref = len(X_train)
+unit = np.eye(1 + main_train.shape[1] + extra_train.shape[1])
+
+difference_rows = []
+start = 1
+for thresholds in MAIN_THRESHOLDS.values():
+    stop = start + len(thresholds)
+    difference_rows.append(unit[start:stop - 1] - unit[start + 1:stop])
+    start = stop
+
+smoothness_rows = np.vstack(difference_rows)
+unit_extra = unit[1 + main_train.shape[1]:]
+regularizer_rows = np.vstack([
+    np.sqrt(3) * smoothness_rows,
+    np.sqrt(300) * unit_extra,
+    1e-4 * unit,
+])
+regularizer_zeros = np.zeros(len(regularizer_rows))
+smoothness_row_count = len(smoothness_rows)
+extra_row_count = len(unit_extra)
 
 def my_kfold(n_samples, n_splits=5, shuffle=True, random_state=42):
     indices = np.arange(n_samples)
@@ -354,7 +360,7 @@ def assign_branches(steps_np, target_np, return_iterations=False):
     if upper.sum() == 0 or upper.sum() == len(upper):
         raise ValueError("EM branch assignment needs two non-empty groups.")
 
-    for iteration in range(1, 51):
+    for iteration in range(1, 25):
         low = LinearRegression().fit(steps_np[~upper], target_np[~upper])
         high = LinearRegression().fit(steps_np[upper], target_np[upper])
         low_pred = low.predict(steps_np)
@@ -405,144 +411,27 @@ class MyRidgeRegression:
         return X_bias @ self.weights
 
 
-from itertools import combinations
-
-BASE_PIECEWISE_FEATURES = [
-    "TotalDebtToIncomeRatio",
-       "InterestRate",
-       "BaseInterestRate",
-        "CreditScore",
-        "MonthlyIncome",
-        "AnnualIncome",
-        "TotalAssets"
-]
-BASE_ALPHA = 0.001
 BASE_RANDOM_STATE = 42
 BASE_N_SPLITS = 5
-# BASELINE_CV_MSE = 26.97515
 
-FINAL_N_KNOTS = 4
-FINAL_KNOT_QUANTILES = [0.20, 0.40, 0.60, 0.80]
-FINAL_ALPHA = 0.001
-FINAL_N_SPLITS = 5
-FINAL_RANDOM_STATE = 42
 
-interaction_features = [
-    "TotalDebtToIncomeRatio",
-    "InterestRate",
-    "BaseInterestRate",
-    "CreditScore",
-    "MonthlyIncome",
-    "AnnualIncome",
-    "TotalAssets"
-]
-removed_pairs = [
-    ("CreditScore", "TotalAssets"),
-    ("BaseInterestRate", "TotalAssets"),
-    ("InterestRate", "TotalAssets"),
-    ("MonthlyIncome", "AnnualIncome"),
-    ("CreditScore", "AnnualIncome"),
-    ("CreditScore", "MonthlyIncome"),
-    ("InterestRate", "BaseInterestRate")
-]
-all_pairs = list(combinations(interaction_features, 2))
-best_interaction_pairs = [
-    pair for pair in all_pairs
-    if pair not in removed_pairs
-]
-
-pairs_to_remove_5 = [
-    ("TotalDebtToIncomeRatio", "MonthlyIncome"),
-    ("BaseInterestRate", "CreditScore"),
-    ("BaseInterestRate", "MonthlyIncome"),
-    ("AnnualIncome", "TotalAssets"),
-    ("BaseInterestRate", "AnnualIncome")
-]
-pairs_9 = [
-    pair for pair in best_interaction_pairs
-    if pair not in pairs_to_remove_5
-]
-
-# Используем ранее отобранные 9 взаимодействий
-FINAL_INTERACTION_PAIRS = pairs_9 
 def evaluate_model(
     X,
     y,
     branch_weight_df,
-    piecewise_features=BASE_PIECEWISE_FEATURES,
-    interaction_pairs=None,
-    alpha=BASE_ALPHA,
-    categorical_data=None,
-    target_encode_features=None,
-    target_encode_alpha=10,
-    knot_quantiles=(0.2, 0.4, 0.6, 0.8)
+    main_train,
+    extra_train,
 ):
-    """Evaluate the ridge pipeline with two soft-switched Ridge branches.
-    Branch membership uses EM assignment from the main threshold features.
-    The p model is iteratively refined on border cases (B4).
-    Validation features are clipped to each training fold's feature ranges.
-    """
-    X_array = X.to_numpy(dtype=float)
+    """Evaluate the two-branch linear model with internal cross-validation."""
     y_array = np.asarray(y, dtype=float)
+    if len(X) != len(y_array):
+        raise ValueError("X and y must contain the same number of rows.")
     if len(branch_weight_df) != len(y_array):
         raise ValueError("branch_weight_df must align with X and y rows.")
+    if not (len(main_train) == len(extra_train) == len(y_array)):
+        raise ValueError("main_train and extra_train must align with X and y rows.")
 
     fold_scores = []
-
-    if categorical_data is not None and target_encode_features is not None:
-        categorical_array = (
-            categorical_data[target_encode_features]
-            .fillna("__MISSING__")
-            .astype(str)
-            .to_numpy()
-        )
-    else:
-        categorical_array = None
-
-    main_threshold_indices = X.columns.get_indexer(
-        MAIN_THRESHOLD_FEATURE_NAMES
-    )
-    if np.any(main_threshold_indices < 0):
-        raise ValueError("Legacy X is missing one or more MAIN threshold features.")
-    bankruptcy_idx = X.columns.get_loc("BankruptcyHistory")
-    defaults_idx = X.columns.get_loc("PreviousLoanDefaults")
-    employed_idx = X.columns.get_loc("EmploymentStatus_Employed")
-
-    def fit_target_encoder(categories, targets):
-        mappings = []
-
-        global_mean = np.mean(targets)
-
-        for j in range(categories.shape[1]):
-            temp = pd.DataFrame({
-                "category": categories[:, j],
-                "target": targets
-            })
-
-            stats = temp.groupby("category")["target"].agg(
-                ["mean", "count"]
-            )
-
-            smoothed = (
-                stats["count"] * stats["mean"]
-                + target_encode_alpha * global_mean
-            ) / (
-                stats["count"] + target_encode_alpha
-            )
-
-            mappings.append(smoothed.to_dict())
-
-        return mappings, global_mean
-
-    def apply_target_encoder(categories, mappings, global_mean):
-        encoded = []
-
-        for j, mapping in enumerate(mappings):
-            values = pd.Series(categories[:, j]).map(mapping)
-            values = values.fillna(global_mean)
-            encoded.append(values.to_numpy(dtype=float))
-
-        return np.column_stack(encoded)
 
     for fold_number, (train_idx, val_idx) in enumerate(
         my_kfold(
@@ -553,178 +442,11 @@ def evaluate_model(
         )
     ):
 
-        X_fold_train = X_array[train_idx]
-        X_fold_val = X_array[val_idx]
-
         y_fold_train = y_array[train_idx]
         y_fold_val = y_array[val_idx]
 
-        if categorical_array is not None:
-
-            cat_train = categorical_array[train_idx]
-            cat_val = categorical_array[val_idx]
-
-            encoded_train = np.zeros(
-                (len(train_idx), cat_train.shape[1])
-            )
-
-            inner_splits = min(5, len(train_idx))
-
-            for inner_train_idx, inner_val_idx in my_kfold(
-                len(train_idx),
-                n_splits=inner_splits,
-                shuffle=True,
-                random_state=BASE_RANDOM_STATE + fold_number + 1
-            ):
-
-                mappings, global_mean = fit_target_encoder(
-                    cat_train[inner_train_idx],
-                    y_fold_train[inner_train_idx]
-                )
-
-                encoded_train[inner_val_idx] = apply_target_encoder(
-                    cat_train[inner_val_idx],
-                    mappings,
-                    global_mean
-                )
-
-            mappings, global_mean = fit_target_encoder(
-                cat_train,
-                y_fold_train
-            )
-
-            encoded_val = apply_target_encoder(
-                cat_val,
-                mappings,
-                global_mean
-            )
-
-            X_fold_train = np.column_stack([
-                X_fold_train,
-                encoded_train
-            ])
-
-            X_fold_val = np.column_stack([
-                X_fold_val,
-                encoded_val
-            ])
-
-        train_hinges = []
-        val_hinges = []
-
-        for feature in piecewise_features:
-
-            feature_idx = X.columns.get_loc(feature)
-
-            train_values = X_fold_train[:, feature_idx]
-            val_values = X_fold_val[:, feature_idx]
-
-            knots = np.quantile(
-                train_values,
-                knot_quantiles
-            )
-
-            train_hinges.append(
-                np.column_stack([
-                    np.maximum(train_values - knot, 0)
-                    for knot in knots
-                ])
-            )
-
-            val_hinges.append(
-                np.column_stack([
-                    np.maximum(val_values - knot, 0)
-                    for knot in knots
-                ])
-            )
-
-        X_fold_train = np.column_stack(
-            [X_fold_train] + train_hinges
-        )
-
-        X_fold_val = np.column_stack(
-            [X_fold_val] + val_hinges
-        )
-
-# --- H6: Yeo-Johnson ---
-        YJ_COLS = ["AnnualIncome", "MonthlyIncome", "TotalAssets",
-                "TotalLiabilities", "NetWorth", "LoanAmount"]
-
-        pt = PowerTransformer(method="yeo-johnson", standardize=False)
-        # fit ТОЛЬКО на train-фолде
-        train_vals = X_fold_train[:, [X.columns.get_loc(c) for c in YJ_COLS]]
-        val_vals   = X_fold_val[:,   [X.columns.get_loc(c) for c in YJ_COLS]]
-
-        pt.fit(train_vals)
-        train_t = pt.transform(train_vals)
-        val_t   = pt.transform(val_vals)
-
-        # добавляем в конец (не заменяем исходные — Ridge сам разберётся)
-        X_fold_train = np.column_stack([X_fold_train, train_t])
-        X_fold_val   = np.column_stack([X_fold_val,   val_t])
-
-        mean = X_fold_train.mean(axis=0)
-        std = X_fold_train.std(axis=0)
-
-        std[std == 0] = 1
-
-        X_fold_train = (X_fold_train - mean) / std
-        X_fold_val = (X_fold_val - mean) / std
-        # Добавляем взаимодействия
-        if interaction_pairs is not None:
-
-            for feature_1, feature_2 in interaction_pairs:
-
-                idx_1 = X.columns.get_loc(feature_1)
-                idx_2 = X.columns.get_loc(feature_2)
-
-                interaction_train = (
-                    X_fold_train[:, idx_1]
-                    * X_fold_train[:, idx_2]
-                )
-
-                interaction_val = (
-                    X_fold_val[:, idx_1]
-                    * X_fold_val[:, idx_2]
-                )
-
-                interaction_mean = interaction_train.mean()
-                interaction_std = interaction_train.std()
-
-                if interaction_std == 0:
-                    interaction_std = 1
-
-                interaction_train = (
-                    interaction_train - interaction_mean
-                ) / interaction_std
-
-                interaction_val = (
-                    interaction_val - interaction_mean
-                ) / interaction_std
-
-                X_fold_train = np.column_stack([
-                    X_fold_train,
-                    interaction_train
-                ])
-
-                X_fold_val = np.column_stack([
-                    X_fold_val,
-                    interaction_val
-                ])
-
-        # --- clip extra-признаков по train-диапазону ---
-        # защита от выбросов на val-фолде
-        train_min = X_fold_train.min(axis=0)
-        train_max = X_fold_train.max(axis=0)
-        X_fold_val = np.clip(X_fold_val, train_min, train_max)
-
-        # --- 4a. EM-разметка только по main_features ---
-        main_steps_train = np.column_stack([
-            X_fold_train[:, main_threshold_indices],
-            X_fold_train[:, bankruptcy_idx],
-            X_fold_train[:, defaults_idx],
-            1.0 - X_fold_train[:, employed_idx],
-        ])
+        # --- 4a. EM-разметка по main_features ---
+        main_steps_train = main_train.iloc[train_idx].to_numpy(dtype=float)
         upper, em_iterations = assign_branches(
             main_steps_train,
             y_fold_train,
@@ -763,26 +485,60 @@ def evaluate_model(
 
         p_va = np.clip(weight_model.predict(z_fold_val), 0.0, 1.0)
         p_interior_share = np.mean((p_va > 0.0) & (p_va < 1.0))
-        print(
-            f"p fold {fold_number + 1}: iterations={transition_iteration}, "
-            f"min={p_va.min():.6f}, max={p_va.max():.6f}, "
-            f"mean={p_va.mean():.6f}, interior={p_interior_share:.3f}"
-        )
+        # print(
+        #     f"p fold {fold_number + 1}: iterations={transition_iteration}, "
+        #     f"min={p_va.min():.6f}, max={p_va.max():.6f}, "
+        #     f"mean={p_va.mean():.6f}, interior={p_interior_share:.3f}"
+        # )
 
-        # --- 4c. Переобучить f_low / f_high на финальной разметке ---
-        low_model = MyRidgeRegression(alpha=alpha).fit(
-            X_fold_train[~upper],
-            y_fold_train[~upper]
-        )
-        high_model = MyRidgeRegression(alpha=alpha).fit(
-            X_fold_train[upper],
-            y_fold_train[upper]
-        )
+        # --- 4c. Ветки на main + масштабированных extra-признаках ---
+        main_fold_train = main_train.iloc[train_idx].to_numpy(dtype=float)
+        main_fold_val = main_train.iloc[val_idx].to_numpy(dtype=float)
+        extra_fold_train = extra_train.iloc[train_idx]
+        extra_fold_val = extra_train.iloc[val_idx]
+
+        phi_fold_train = np.column_stack([
+            np.ones(len(train_idx)),
+            main_fold_train,
+            extra_scaler_full.transform(extra_fold_train),
+        ])
+        phi_fold_val = np.column_stack([
+            np.ones(len(val_idx)),
+            main_fold_val,
+            extra_scaler_full.transform(extra_fold_val),
+        ])
+        if fold_number == 0:
+            print("phi_fold_train.shape:", phi_fold_train.shape)
+
+        fold_regularizer_scale = np.sqrt(len(train_idx) / n_ref)
+        fold_regularizer_rows = np.vstack([
+            fold_regularizer_scale
+            * regularizer_rows[:smoothness_row_count],
+            fold_regularizer_scale
+            * regularizer_rows[
+                smoothness_row_count:smoothness_row_count + extra_row_count
+            ],
+            regularizer_rows[smoothness_row_count + extra_row_count:],
+        ])
+        if fold_number == 0:
+            print(
+                "regularizer multipliers:",
+                np.sqrt(len(train_idx) * 100 / n_ref),
+                np.sqrt(len(train_idx) * 10_000 / n_ref),
+            )
+
+        segment_models = [
+            LinearRegression(fit_intercept=False).fit(
+                np.vstack([phi_fold_train[mask], fold_regularizer_rows]),
+                np.r_[y_fold_train[mask], regularizer_zeros],
+            )
+            for mask in (~upper, upper)
+        ]
 
         # --- 4d. Смешанный прогноз ---
         pred_va = (
-            (1 - p_va) * low_model.predict(X_fold_val)
-            + p_va * high_model.predict(X_fold_val)
+            (1 - p_va) * segment_models[0].predict(phi_fold_val)
+            + p_va * segment_models[1].predict(phi_fold_val)
         )
         fold_scores.append(my_mse(y_fold_val, pred_va))
 
@@ -792,37 +548,13 @@ def evaluate_model(
         "std_mse": np.std(fold_scores)
     }
 
-# BEST_CV_MSE = 26.9751465121
-# BEST_CV_STD = 1.6169927444
-
-# BEST_ALPHA = 0.00225
-
-# BEST_N_KNOTS = 4
-# BEST_KNOT_QUANTILES = [0.20, 0.40, 0.60, 0.80]
-
-# BEST_INTERACTION_PAIRS = pairs_9
-
-# BEST_N_SPLITS = 5
-# BEST_RANDOM_STATE = 42
-
-# BEST_INTERACTION_FEATURES = [
-#     "TotalDebtToIncomeRatio",
-#     "InterestRate",
-#     "BaseInterestRate",
-#     "CreditScore",
-#     "MonthlyIncome",
-#     "AnnualIncome",
-#     "TotalAssets"
-# ]
-
-# ===== (без изменений) evaluate_model, my_kfold, MyRidgeRegression, fit, to_csv =====
+# ===== CV on the full deduplicated training set =====
 final_fold_results = evaluate_model(
     X_train,
     y_train,
-    branch_weight_df=branch_weight_df.loc[X_train.index].reset_index(drop=True),
-    interaction_pairs=FINAL_INTERACTION_PAIRS,
-    alpha=FINAL_ALPHA,
-    knot_quantiles=FINAL_KNOT_QUANTILES
+    branch_weight_df=branch_weight_df,
+    main_train=main_train,
+    extra_train=extra_train,
 )
 
 final_mean_mse = final_fold_results["mean_mse"]
@@ -830,15 +562,87 @@ final_std_mse = final_fold_results["std_mse"]
 
 print("-" * 45)
 print(f"CV MSE: {final_mean_mse:.5f}")
-previous = 25.55773
-print(f"Previous MSE:{previous}")
-print(f"Diference {previous - final_mean_mse}")
 print("=" * 45)
 
 # ===== ШАГ 1: отладочные print'ы =====
-print("main_train:", main_train.shape, "extra_train:", extra_train.shape)
-print("main_test:", main_test.shape, "extra_test:", extra_test.shape)
-print("branch_weight_features:", branch_weight_df.shape)
-print("NaN в main_train:", int(main_train.isna().sum().sum()))
-print("NaN в extra_train:", int(extra_train.isna().sum().sum()))
-print("NaN в extra_test:", int(extra_test.isna().sum().sum()))
+# print("main_train:", main_train.shape, "extra_train:", extra_train.shape)
+# print("main_test:", main_test.shape, "extra_test:", extra_test.shape)
+# print("branch_weight_features:", branch_weight_df.shape)
+# print(
+#     "train rows:",
+#     len(main_train),
+#     len(extra_train),
+#     len(X_train),
+#     len(y_train),
+# )
+# print("n_ref:", n_ref, "regularizer_rows:", regularizer_rows.shape)
+# print("NaN в main_train:", int(main_train.isna().sum().sum()))
+# print("NaN в extra_train:", int(extra_train.isna().sum().sum()))
+# print("NaN в extra_test:", int(extra_test.isna().sum().sum()))
+
+if final_mean_mse < 19:
+    upper_full, final_em_iterations = assign_branches(
+        main_train.to_numpy(dtype=float),
+        y_train,
+        return_iterations=True,
+    )
+    # print(
+    #     f"Final EM: iterations={final_em_iterations}, "
+    #     f"upper={int(upper_full.sum())}, lower={int((~upper_full).sum())}"
+    # )
+
+    final_index_scaler = StandardScaler().fit(branch_weight_df)
+    z_train_full = final_index_scaler.transform(branch_weight_df)
+    branch_weight_test = branch_weight_features(test_features).reindex(
+        columns=branch_weight_df.columns,
+        fill_value=0.0,
+    )
+    z_test = final_index_scaler.transform(branch_weight_test)
+
+    final_transition = np.ones(len(y_train), dtype=bool)
+    for _ in range(6):
+        final_weight_model = LinearRegression().fit(
+            z_train_full[final_transition],
+            upper_full[final_transition].astype(float),
+        )
+        index_train = final_weight_model.predict(z_train_full)
+        updated_transition = (index_train > 0) & (index_train < 1)
+        if not updated_transition.any():
+            break
+        final_transition = updated_transition
+
+    p_test = np.clip(final_weight_model.predict(z_test), 0.0, 1.0)
+    phi_train_full = np.column_stack([
+        np.ones(len(y_train)),
+        main_train.to_numpy(dtype=float),
+        extra_scaler_full.transform(extra_train),
+    ])
+    phi_test = np.column_stack([
+        np.ones(len(test_features)),
+        main_test.to_numpy(dtype=float),
+        extra_scaler_full.transform(extra_test),
+    ])
+    final_segment_models = [
+        LinearRegression(fit_intercept=False).fit(
+            np.vstack([phi_train_full[mask], regularizer_rows]),
+            np.r_[y_train[mask], regularizer_zeros],
+        )
+        for mask in (~upper_full, upper_full)
+    ]
+    test_predictions = (
+        (1 - p_test) * final_segment_models[0].predict(phi_test)
+        + p_test * final_segment_models[1].predict(phi_test)
+    )
+
+    if len(sample_submission) != len(test_predictions):
+        raise ValueError("Submission template and test data row counts differ.")
+    if "ID" in sample_submission and "ID" in test:
+        if not sample_submission["ID"].equals(test["ID"]):
+            raise ValueError("Submission template IDs do not match test IDs.")
+
+    submission = sample_submission.copy()
+    submission["RiskScore"] = test_predictions
+    submission_path = BASE_DIR / "submission.csv"
+    submission.to_csv(submission_path, index=False)
+    # print("Submission saved:", submission_path)
+    # print(submission.head().to_string(index=False))
