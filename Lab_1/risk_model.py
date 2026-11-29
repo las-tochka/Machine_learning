@@ -33,7 +33,6 @@ y = train_model.RiskScore.astype(float).to_numpy()
 X_train = X
 y_train = y
 
-# ===== ШАГ 1: общие константы и threshold_features =====
 MAIN_THRESHOLDS = {
     "CreditScore": [600, 650, 700],
     "DebtToIncomeRatio": [0.2, 0.3, 0.4],
@@ -87,7 +86,6 @@ def main_features(frame):
     return pd.DataFrame(features, index=frame.index)
 
 
-# ===== ШАГ 1: extra_features (financial_ratios + sign-log) =====
 def financial_ratios(x):
     income = x.AnnualIncome.replace(0, np.nan)
     monthly = x.MonthlyIncome.replace(0, np.nan)
@@ -146,7 +144,6 @@ def branch_weight_features(frame):
     return pd.concat([numeric, categories], axis=1)
 
 
-# ===== ШАГ 1: построение main/extra для train и test =====
 train_model_features = train_model.drop(columns=["RiskScore"]).copy()
 test_features = test.copy()
 
@@ -445,7 +442,6 @@ def evaluate_model(
         y_fold_train = y_array[train_idx]
         y_fold_val = y_array[val_idx]
 
-        # --- 4a. EM-разметка по main_features ---
         main_steps_train = main_train.iloc[train_idx].to_numpy(dtype=float)
         upper, em_iterations = assign_branches(
             main_steps_train,
@@ -461,7 +457,6 @@ def evaluate_model(
             f"upper={int(upper.sum())}, lower={int((~upper).sum())}"
         )
 
-        # --- 4b. Вес p: LinearRegression на branch_weight_features ---
         branch_weight_train = branch_weight_df.iloc[train_idx]
         branch_weight_val = branch_weight_df.iloc[val_idx]
         index_scaler = StandardScaler().fit(branch_weight_train)
@@ -484,14 +479,7 @@ def evaluate_model(
             transition = updated_transition
 
         p_va = np.clip(weight_model.predict(z_fold_val), 0.0, 1.0)
-        p_interior_share = np.mean((p_va > 0.0) & (p_va < 1.0))
-        # print(
-        #     f"p fold {fold_number + 1}: iterations={transition_iteration}, "
-        #     f"min={p_va.min():.6f}, max={p_va.max():.6f}, "
-        #     f"mean={p_va.mean():.6f}, interior={p_interior_share:.3f}"
-        # )
 
-        # --- 4c. Ветки на main + масштабированных extra-признаках ---
         main_fold_train = main_train.iloc[train_idx].to_numpy(dtype=float)
         main_fold_val = main_train.iloc[val_idx].to_numpy(dtype=float)
         extra_fold_train = extra_train.iloc[train_idx]
@@ -535,7 +523,6 @@ def evaluate_model(
             for mask in (~upper, upper)
         ]
 
-        # --- 4d. Смешанный прогноз ---
         pred_va = (
             (1 - p_va) * segment_models[0].predict(phi_fold_val)
             + p_va * segment_models[1].predict(phi_fold_val)
@@ -548,7 +535,6 @@ def evaluate_model(
         "std_mse": np.std(fold_scores)
     }
 
-# ===== CV on the full deduplicated training set =====
 final_fold_results = evaluate_model(
     X_train,
     y_train,
@@ -564,21 +550,6 @@ print("-" * 45)
 print(f"CV MSE: {final_mean_mse:.5f}")
 print("=" * 45)
 
-# ===== ШАГ 1: отладочные print'ы =====
-# print("main_train:", main_train.shape, "extra_train:", extra_train.shape)
-# print("main_test:", main_test.shape, "extra_test:", extra_test.shape)
-# print("branch_weight_features:", branch_weight_df.shape)
-# print(
-#     "train rows:",
-#     len(main_train),
-#     len(extra_train),
-#     len(X_train),
-#     len(y_train),
-# )
-# print("n_ref:", n_ref, "regularizer_rows:", regularizer_rows.shape)
-# print("NaN в main_train:", int(main_train.isna().sum().sum()))
-# print("NaN в extra_train:", int(extra_train.isna().sum().sum()))
-# print("NaN в extra_test:", int(extra_test.isna().sum().sum()))
 
 if final_mean_mse < 19:
     upper_full, final_em_iterations = assign_branches(
@@ -586,10 +557,6 @@ if final_mean_mse < 19:
         y_train,
         return_iterations=True,
     )
-    # print(
-    #     f"Final EM: iterations={final_em_iterations}, "
-    #     f"upper={int(upper_full.sum())}, lower={int((~upper_full).sum())}"
-    # )
 
     final_index_scaler = StandardScaler().fit(branch_weight_df)
     z_train_full = final_index_scaler.transform(branch_weight_df)
@@ -644,5 +611,3 @@ if final_mean_mse < 19:
     submission["RiskScore"] = test_predictions
     submission_path = BASE_DIR / "submission.csv"
     submission.to_csv(submission_path, index=False)
-    # print("Submission saved:", submission_path)
-    # print(submission.head().to_string(index=False))
