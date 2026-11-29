@@ -37,7 +37,7 @@ y_train = y
 MAIN_THRESHOLDS = {
     "CreditScore": [600, 650, 700],
     "DebtToIncomeRatio": [0.2, 0.3, 0.4],
-    # "CreditCardUtilizationRate": [0.2, 0.4, 0.6],
+    "CreditCardUtilizationRate": [0.2, 0.4, 0.6],
     "LengthOfCreditHistory": [3, 7, 10],
     "AnnualIncome": [30_000, 50_000, 80_000, 120_000],
     "NetWorth": [50_000, 100_000, 250_000, 500_000],
